@@ -24,10 +24,20 @@ from typing import Optional
 import httpx
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from supabase import create_client, Client
 
 app = FastAPI(title="Net Takip API")
+
+# Mobil uygulama artık bir WebView (HTML/JS) içinden fetch() ile bu API'yi
+# çağırıyor - bu yüzden CORS'a izin vermemiz gerekiyor.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
