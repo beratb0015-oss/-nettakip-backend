@@ -1,3 +1,4 @@
+
 """
 NET TAKİP - Bulut Backend (FastAPI)
 ------------------------------------
@@ -18,6 +19,8 @@ Yerel test:
 import os
 import re
 import math
+import socket
+from urllib.parse import urlparse
 from datetime import date
 from typing import Optional
 
@@ -39,8 +42,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+def _temizle_url(url: str) -> str:
+    """Başta/sonda boşluk, tırnak, / ve /rest/v1 fazlalıklarını temizler."""
+    url = url.strip().strip('"').strip("'").strip()
+    url = url.rstrip("/")
+    if url.endswith("/rest/v1"):
+        url = url[: -len("/rest/v1")]
+    return url.rstrip("/")
+
+
+SUPABASE_URL = _temizle_url(os.environ.get("SUPABASE_URL", ""))
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip().strip('"').strip("'").strip()
 supabase: Optional[Client] = None
 if SUPABASE_URL and SUPABASE_KEY:
     supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -256,3 +268,26 @@ def ilerleme_getir(kullanici_id: str):
 @app.get("/")
 def kok():
     return {"durum": "calisiyor", "mesaj": "Net Takip API ayakta"}
+
+
+@app.get("/debug")
+def debug():
+    """Sunucunun gerçekte hangi Supabase ayarlarını gördüğünü gösterir.
+    Anahtarın kendisini göstermez, sadece uzunluk ve ilk 3 harfini yazar."""
+    ham_url = os.environ.get("SUPABASE_URL", "")
+    ham_key = os.environ.get("SUPABASE_KEY", "")
+    host = urlparse(SUPABASE_URL).hostname
+    try:
+        dns = "cozuldu: " + socket.gethostbyname(host) if host else "host bos"
+    except Exception as e:
+        dns = f"COZULEMEDI: {e}"
+    return {
+        "url_ham_deger": repr(ham_url),
+        "url_temizlenmis": SUPABASE_URL,
+        "host": host,
+        "dns": dns,
+        "key_uzunluk": len(SUPABASE_KEY),
+        "key_ilk_3_harf": SUPABASE_KEY[:3],
+        "key_basinda_sonunda_bosluk_vardi": ham_key != ham_key.strip(),
+        "supabase_istemcisi_hazir": supabase is not None,
+    }
