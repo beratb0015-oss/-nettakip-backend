@@ -1,4 +1,3 @@
-
 """
 NET TAKİP - Bulut Backend (FastAPI)
 ------------------------------------
@@ -20,6 +19,7 @@ import os
 import re
 import math
 import socket
+import time
 from urllib.parse import urlparse
 from datetime import date
 from typing import Optional
@@ -66,6 +66,7 @@ class ProfilOlustur(BaseModel):
     universite: str
     bolum: str
     aktif_gunler: str = "Her gün"
+    hedef_net_elle: Optional[float] = None   # kullanıcı biliyorsa kendisi yazar
 
 
 class NetKaydi(BaseModel):
@@ -81,64 +82,163 @@ class IlerlemeKaydi(BaseModel):
 
 
 # ---------------------------------------------------------------------
-# YKSATLAS.COM ÜZERİNDEN HEDEF SIRALAMA/NET ARAMA
+# HEDEF SIRALAMA / NET ARAMA  (kaynak: miletakademi.net, YKS 2026 başarı sıralamaları)
 # ---------------------------------------------------------------------
+VARSAYILAN_HEDEF_NET = 120.0
+SAYFA_ONBELLEK_SURESI = 6 * 3600
+_SAYFA_ONBELLEK: dict = {}
+
+TARAYICI_BASLIKLARI = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+    "Accept-Language": "tr-TR,tr;q=0.9",
+    "Accept": "text/html,application/xhtml+xml",
+}
+
+GENEL_KELIMELER = {"universitesi", "universite", "uni", "unv", "university"}
+
+# Sık kullanılan kısaltmalar -> okulun sayfadaki adı
+KISALTMALAR = {
+    "odtu": "orta dogu teknik",
+    "itu": "istanbul teknik",
+    "ytu": "yildiz teknik",
+    "ktu": "karadeniz teknik",
+    "gtu": "gebze teknik",
+    "deu": "dokuz eylul",
+    "bilkent": "ihsan dogramaci bilkent",
+    "ibu": "bolu abant izzet baysal",
+    "comu": "canakkale onsekiz mart",
+    "metu": "orta dogu teknik",
+}
+
+# Başarı sırası -> yaklaşık toplam net (TYT 120 + AYT 80 = 200 üzerinden).
+# DİKKAT: Bunlar KABA tahmindir (sınav zorluğuna göre yıldan yıla +-10-15 net oynar).
+# Gerçek netin biliniyorsa kullanıcı kendisi girer (hedef_net_elle).
+NET_TABLOSU = [
+    (100, 196.0), (1000, 190.0), (5000, 172.0), (10000, 160.0), (25000, 140.0),
+    (50000, 122.0), (100000, 100.0), (200000, 78.0), (300000, 62.0), (500000, 45.0),
+]
+
+
 def slug_yap(metin: str) -> str:
-    """'Bilgisayar Mühendisliği' -> 'bilgisayar-muhendisligi' """
-    tr_harfler = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
-    metin = metin.translate(tr_harfler).lower()
-    metin = re.sub(r"[^a-z0-9]+", "-", metin).strip("-")
-    return metin
+    """'Bilgisayar Mühendisliği (İngilizce)' -> 'bilgisayar-muhendisligi' """
+    metin = re.sub(r"\(.*?\)", " ", metin)
+    metin = metin.replace("İ", "i").replace("I", "ı")
+    metin = metin.lower().translate(str.maketrans("çğıöşüâîû", "cgiosuaiu"))
+    return re.sub(r"[^a-z0-9]+", "-", metin).strip("-")
+
+
+def metin_normallestir(s: str) -> str:
+    s = s.replace("İ", "i").replace("I", "ı").lower()
+    s = s.translate(str.maketrans("çğıöşüâîû", "cgiosuaiu"))
+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def kelimeler(s: str) -> set:
+    n = metin_normallestir(s)
+    n = KISALTMALAR.get(n, n)
+    return {k for k in n.split() if k not in GENEL_KELIMELER}
 
 
 def siralamadan_net_tahmini(siralama: int) -> float:
-    """Aynı sezgisel formül: sıralama -> yaklaşık toplam net (0-138 aralığı)."""
-    if siralama <= 0:
-        return 80.0
-    net = 130.0 - 22.0 * math.log10(siralama)
-    return max(20.0, min(138.0, net))
+    """Başarı sırasını, tablo üzerinde log ölçeğinde doğrusal ara değerleme ile nete çevirir."""
+    if siralama <= NET_TABLOSU[0][0]:
+        return NET_TABLOSU[0][1]
+    if siralama >= NET_TABLOSU[-1][0]:
+        return NET_TABLOSU[-1][1]
+    for (r1, n1), (r2, n2) in zip(NET_TABLOSU, NET_TABLOSU[1:]):
+        if r1 <= siralama <= r2:
+            oran = (math.log10(siralama) - math.log10(r1)) / (math.log10(r2) - math.log10(r1))
+            return round(n1 + (n2 - n1) * oran, 1)
+    return VARSAYILAN_HEDEF_NET
+
+
+def satirlari_ayikla(html: str) -> list:
+    """Tablodaki her satırdan üniversite adı ve başarı sırasını çıkarır. 'Dolmadı' olanlar atlanır."""
+    soup = BeautifulSoup(html, "html.parser")
+    sonuc = []
+    for tr in soup.find_all("tr"):
+        hucreler = tr.find_all(["td", "th"])
+        if len(hucreler) < 2:
+            continue
+        metinler = [h.get_text(" ", strip=True) for h in hucreler]
+        sira_metni = metinler[-1].strip()
+        if not re.fullmatch(r"\d{1,3}(?:\.\d{3})*", sira_metni):
+            continue
+        ad_hucresi = max(hucreler[:-1], key=lambda h: len(h.get_text(" ", strip=True)))
+        baglanti = ad_hucresi.find("a")
+        if baglanti and baglanti.get_text(strip=True):
+            ad = baglanti.get_text(" ", strip=True)
+        else:
+            ad = re.split(r"\s*Loading", ad_hucresi.get_text(" ", strip=True))[0].strip()
+        if not ad:
+            continue
+        sonuc.append({"ad": ad, "siralama": int(sira_metni.replace(".", ""))})
+    return sonuc
+
+
+def en_iyi_eslesme(satirlar: list, universite: str):
+    """Önce tam ad eşleşmesi, yoksa içeren eşleşme arar. Birden çok program varsa en iyi sıralıyı seçer."""
+    aranan = kelimeler(universite)
+    if not aranan:
+        return None, None
+    tam = [s for s in satirlar if kelimeler(s["ad"]) == aranan]
+    if tam:
+        return min(tam, key=lambda s: s["siralama"]), "tam"
+    iceren = [s for s in satirlar if aranan <= kelimeler(s["ad"])]
+    if iceren:
+        return min(iceren, key=lambda s: (len(kelimeler(s["ad"]) - aranan), s["siralama"])), "yaklasik"
+    return None, None
+
+
+async def sayfayi_getir(slug: str):
+    simdi = time.time()
+    onbellekte = _SAYFA_ONBELLEK.get(slug)
+    if onbellekte and simdi - onbellekte[0] < SAYFA_ONBELLEK_SURESI:
+        return onbellekte[1], 200, None
+    url = f"https://miletakademi.net/{slug}-taban-puanlari"
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers=TARAYICI_BASLIKLARI) as client:
+            r = await client.get(url)
+        if r.status_code == 200:
+            _SAYFA_ONBELLEK[slug] = (simdi, r.text)
+            return r.text, 200, None
+        return None, r.status_code, f"HTTP {r.status_code}"
+    except Exception as e:
+        return None, None, f"{type(e).__name__}: {e}"
 
 
 async def hedef_bilgisi_bul(universite: str, bolum: str) -> dict:
-    """
-    yksatlas.com/bolum/{slug} sayfasını çeker, verilen üniversite adını
-    içeren satırı bulup başarı sırasını okur. Bulamazsa None döner.
-    NOT: Bu bir web kazıma (scraping) işlemidir; hedef site tasarımını
-    değiştirirse bu fonksiyonun güncellenmesi gerekir.
-    """
-    bolum_slug = slug_yap(bolum)
-    url = f"https://yksatlas.com/bolum/{bolum_slug}"
+    """Bölümün sayfasından üniversitenin başarı sırasını bulur, tahmini nete çevirir."""
+    slug = slug_yap(bolum)
+    html, durum, hata = await sayfayi_getir(slug)
+    ayrinti = {"sayfa": f"https://miletakademi.net/{slug}-taban-puanlari", "http_durumu": durum, "hata": hata}
+    yedek = {"bulundu": False, "hedef_siralama": 0, "hedef_net": VARSAYILAN_HEDEF_NET,
+             "kaynak": "varsayilan", "ayrinti": ayrinti}
+    if not html:
+        return yedek
 
-    async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "Mozilla/5.0"}) as client:
-        try:
-            r = await client.get(url)
-            r.raise_for_status()
-        except Exception:
-            return {"bulundu": False, "hedef_net": siralamadan_net_tahmini(0), "kaynak": "varsayilan"}
+    satirlar = satirlari_ayikla(html)
+    ayrinti["okunan_satir_sayisi"] = len(satirlar)
+    if not satirlar:
+        ayrinti["sayfa_basi"] = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)[:300]
+        return yedek
 
-    soup = BeautifulSoup(r.text, "html.parser")
-    metin = soup.get_text(" ", strip=True)
+    secilen, tur = en_iyi_eslesme(satirlar, universite)
+    if not secilen:
+        ayrinti["ilk_uc_satir"] = satirlar[:3]
+        ayrinti["not"] = "Bu bölüm sayfasında üniversite adı eşleşmedi."
+        return yedek
 
-    # Üniversite adını sayfa metninde ara, yakınındaki sayıyı sıralama olarak al.
-    uni_kelimeler = universite.upper().split()
-    en_iyi_sira = None
-    for satir in metin.split("  "):
-        if any(k in satir.upper() for k in uni_kelimeler if len(k) > 3):
-            sayilar = re.findall(r"\b\d{1,3}(?:\.\d{3})*\b", satir)
-            if sayilar:
-                aday = int(sayilar[-1].replace(".", ""))
-                if 1 <= aday <= 3_000_000:
-                    en_iyi_sira = aday
-                    break
-
-    if en_iyi_sira is None:
-        return {"bulundu": False, "hedef_net": siralamadan_net_tahmini(0), "kaynak": "varsayilan"}
-
+    ayrinti["eslesen_ad"] = secilen["ad"]
+    ayrinti["eslesme_turu"] = tur
     return {
         "bulundu": True,
-        "hedef_siralama": en_iyi_sira,
-        "hedef_net": round(siralamadan_net_tahmini(en_iyi_sira), 1),
-        "kaynak": url,
+        "hedef_siralama": secilen["siralama"],
+        "hedef_net": siralamadan_net_tahmini(secilen["siralama"]),
+        "kaynak": f"miletakademi.net | {secilen['ad']} | sıra {secilen['siralama']} | tahmini net",
+        "ayrinti": ayrinti,
     }
 
 
@@ -152,18 +252,30 @@ async def profil_olustur(p: ProfilOlustur):
 
     hedef = await hedef_bilgisi_bul(p.universite, p.bolum)
 
+    hedef_net = hedef["hedef_net"]
+    kaynak = hedef["kaynak"]
+    if p.hedef_net_elle and p.hedef_net_elle > 0:
+        hedef_net = round(p.hedef_net_elle, 1)
+        kaynak = "kullanici girdi"
+
     kayit = {
         "kullanici_id": p.kullanici_id,
         "universite": p.universite,
         "bolum": p.bolum,
         "hedef_siralama": hedef.get("hedef_siralama", 0),
-        "hedef_net": hedef["hedef_net"],
+        "hedef_net": hedef_net,
         "aktif_gunler": p.aktif_gunler,
-        "veri_kaynagi": hedef["kaynak"],
-        "veri_bulundu": hedef["bulundu"],
+        "veri_kaynagi": kaynak,
+        "veri_bulundu": hedef["bulundu"] or kaynak == "kullanici girdi",
     }
     supabase.table("profile").upsert(kayit, on_conflict="kullanici_id").execute()
     return kayit
+
+
+@app.get("/hedef-ara")
+async def hedef_ara(universite: str, bolum: str):
+    """Profil kaydetmeden, aramanın ne bulduğunu gösterir (test için)."""
+    return await hedef_bilgisi_bul(universite, bolum)
 
 
 @app.get("/profil/{kullanici_id}")
